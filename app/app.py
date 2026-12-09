@@ -54,6 +54,7 @@ PAYERS_SHORT = ["Me", "Papa", "Unspecified"]
 MODES_SHORT = ["Slice", "Cash", "SBI CC", "Unspecified"]
 PAYERS_ALL = ["Me", "Papa", "Unspecified", "Papa Credit", "Adjustment"]
 MODES_ALL = ["Slice", "Cash", "SBI CC", "Supplier Credit", "Round-off", "Unspecified"]
+STATUS_OPTIONS = ["Not paid yet", "Part paid", "Paid in full"]
 
 
 # --------------------------------------------------------------------------- #
@@ -89,6 +90,29 @@ def num(v) -> float | None:
 def short_date(d: dt.date) -> str:
     """'23 Mar' - the same style as the 'Date as Written' column."""
     return f"{d.day} {d:%b}"
+
+
+def payment_status(cost: float, paid: float) -> str:
+    """Same rules as the 'Group Payment Status' column in Excel."""
+    bal = round(cost - paid, 2)
+    if abs(bal) < 0.005:
+        return "Paid in full"
+    if paid < 0.005:
+        return "Not paid yet"
+    return "Part paid" if bal > 0 else "Overpaid"
+
+
+def allocate(bills: list, amount: float) -> tuple[list, float]:
+    """Spread a lump sum over bills, oldest first. Returns ([(bill, amount)], leftover)."""
+    left = round(amount, 2)
+    out = []
+    for b in sorted(bills, key=lambda b: (b["date"] or dt.date.min, b["link"])):
+        if left <= 0.005:
+            break
+        take = round(min(left, b["balance"]), 2)
+        out.append((b, take))
+        left = round(left - take, 2)
+    return out, left
 
 
 def header_map(ws) -> dict[str, int]:
@@ -295,6 +319,22 @@ def _ids_in(ws) -> set[str]:
     return {str(ws.cell(r, 1).value) for r in range(2, last_data_row(ws) + 1) if ws.cell(r, 1).value}
 
 
+def _id_rows(ws) -> dict[str, int]:
+    """{ID: row number} for every filled row on a sheet whose first column is the ID."""
+    return {
+        str(ws.cell(r, 1).value): r
+        for r in range(2, last_data_row(ws) + 1)
+        if ws.cell(r, 1).value
+    }
+
+
+def _clear_row_by_id(ws, row_id: str) -> None:
+    row = _id_rows(ws).get(row_id)
+    if row:
+        for col in range(1, ws.max_column + 1):
+            ws.cell(row, col).value = None
+
+
 def write_expense_row(wb, r, row_index: int | None = None) -> None:
     ws = wb["Expenses"]
     values = {
@@ -318,39 +358,39 @@ def write_expense_row(wb, r, row_index: int | None = None) -> None:
     ws.cell(row, h["Group Balance (₹)"]).value = balance
 
 
-def write_payment_row(wb, r) -> None:
-    _write_row(wb["Payments"], {
+def write_payment_row(wb, r, row_index: int | None = None) -> None:
+    ws = wb["Payments"]
+    values = {
         "Payment ID": r["payment_id"], "Payment Date": _dtv(r["payment_date"]),
         "Date as Written": r["date_as_written"], "Main Category": r["main_category"],
         "Subcategory": r["subcategory"], "Amount (₹)": r["amount"], "Payer": r["payer"],
         "Account / Mode": r["account_mode"], "Description": r["description"],
         "Link Group": r["link_group"], "Source Page": r["source_page"], "Notes": r["notes"],
-    })
+    }
+    if row_index is None:
+        _write_row(ws, values)
+    else:
+        h = header_map(ws)
+        for name, value in values.items():
+            ws.cell(row_index, h[name]).value = value
 
 
 def push_to_excel(wb, conn) -> None:
-    """Add every not-yet-synced database entry to the workbook (skips IDs already there)."""
+    """Add/update/remove every not-yet-synced database entry in the workbook."""
     for c in conn.execute("SELECT * FROM categories WHERE synced=0 ORDER BY rowid"):
         add_category(wb, c["main_category"], c["subcategory"], _dtv(c["added_on"]) and _dtv(c["added_on"]).date())
     ws = wb["Expenses"]
-    h = header_map(ws)
     for (expense_id,) in conn.execute("SELECT expense_id FROM expense_deletions"):
-        for row in range(2, last_data_row(ws) + 1):
-            if str(ws.cell(row, h["Expense ID"]).value or "") == expense_id:
-                for col in range(1, ws.max_column + 1):
-                    ws.cell(row, col).value = None
-                break
-    have = {
-        str(ws.cell(row, h["Expense ID"]).value): row
-        for row in range(2, last_data_row(ws) + 1)
-        if ws.cell(row, h["Expense ID"]).value
-    }
+        _clear_row_by_id(ws, expense_id)
+    have = _id_rows(ws)
     for r in conn.execute("SELECT * FROM expenses WHERE synced=0 ORDER BY rowid"):
         write_expense_row(wb, r, have.get(r["expense_id"]))
-    have = _ids_in(wb["Payments"])
+    wp = wb["Payments"]
+    for (payment_id,) in conn.execute("SELECT payment_id FROM payment_deletions"):
+        _clear_row_by_id(wp, payment_id)
+    have = _id_rows(wp)
     for r in conn.execute("SELECT * FROM payments WHERE synced=0 ORDER BY rowid"):
-        if r["payment_id"] not in have:
-            write_payment_row(wb, r)
+        write_payment_row(wb, r, have.get(r["payment_id"]))
 
 
 # --------------------------------------------------------------------------- #
@@ -415,12 +455,15 @@ CREATE TABLE IF NOT EXISTS categories (
   synced INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (main_category, subcategory));
 CREATE TABLE IF NOT EXISTS expense_deletions (
   expense_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS payment_deletions (
+  payment_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 EXP_FIELDS = ["expense_id", "expense_date", "date_as_written", "main_category", "subcategory", "description",
               "quantity", "unit", "rate", "recorded_cost", "link_group", "source_page", "review_needed", "notes"]
 PAY_FIELDS = ["payment_id", "payment_date", "date_as_written", "main_category", "subcategory", "amount",
               "payer", "account_mode", "description", "link_group", "source_page", "notes"]
+_DELETION_TABLES = {"expenses": ("expense_deletions", "expense_id"), "payments": ("payment_deletions", "payment_id")}
 
 
 def db_path_for(xlsx: Path) -> Path:
@@ -460,6 +503,7 @@ def import_from_workbook(conn, wb) -> int:
     """Copy rows that are in Excel but not yet in the database (matched by ID). Returns how many."""
     n = 0
     deleted = {r[0] for r in conn.execute("SELECT expense_id FROM expense_deletions")}
+    deleted_pay = {r[0] for r in conn.execute("SELECT payment_id FROM payment_deletions")}
     for e in sheet_rows(wb["Expenses"]):
         expense_id = _txt(e["Expense ID"])
         if expense_id in deleted:
@@ -477,6 +521,8 @@ def import_from_workbook(conn, wb) -> int:
             conn.execute("INSERT OR IGNORE INTO categories VALUES (?,?,?,1)",
                          (e["Main Category"], e["Subcategory"], None))
     for p in sheet_rows(wb["Payments"]):
+        if _txt(p["Payment ID"]) in deleted_pay:
+            continue
         n += _insert(conn, "payments", PAY_FIELDS, {
             "payment_id": _txt(p["Payment ID"]), "payment_date": _iso(p["Payment Date"]),
             "date_as_written": _txt(p["Date as Written"]), "main_category": _txt(p["Main Category"]),
@@ -525,8 +571,12 @@ def snapshot_db(conn, xlsx: Path) -> None:
 
 def next_id_db(conn, table: str, col: str, prefix: str) -> str:
     pat = re.compile(rf"{prefix}(\d+)")
+    values = [v for (v,) in conn.execute(f"SELECT {col} FROM {table}")]
+    if table in _DELETION_TABLES:  # don't reuse an ID whose deletion hasn't reached Excel yet
+        t, c = _DELETION_TABLES[table]
+        values += [v for (v,) in conn.execute(f"SELECT {c} FROM {t}")]
     best = 0
-    for (v,) in conn.execute(f"SELECT {col} FROM {table}"):
+    for v in values:
         m = pat.fullmatch(str(v or ""))
         if m:
             best = max(best, int(m.group(1)))
@@ -606,15 +656,65 @@ def db_delete_expense(conn, expense_id: str) -> None:
     conn.execute("INSERT OR IGNORE INTO expense_deletions VALUES (?)", (expense_id,))
 
 
+def db_delete_payment(conn, payment_id: str) -> None:
+    cur = conn.execute("DELETE FROM payments WHERE payment_id=?", (payment_id,))
+    if cur.rowcount != 1:
+        raise ValueError(f"Payment {payment_id} could not be found.")
+    conn.execute("INSERT OR IGNORE INTO payment_deletions VALUES (?)", (payment_id,))
+
+
 def db_add_payment(conn, p: dict) -> dict:
     return {"payment_id": _db_add_payment(conn, **p)}
 
 
+def db_add_split_payment(conn, allocations: list, date, payer, mode, notes) -> dict:
+    """One lump sum -> one payment record per bill, so every bill's own balance closes correctly."""
+    ids = []
+    for bill, amount in allocations:
+        ids.append(_db_add_payment(
+            conn, date=date, main=bill["main"], sub=bill["sub"], amount=amount, payer=payer, mode=mode,
+            desc=f"Payment - {bill['desc']}".strip(" -"), link=bill["link"], notes=notes))
+    return {"payment_ids": ids}
+
+
+def db_set_paid_total(conn, link: str, target: float, *, date=None, payer=None, mode=None,
+                      main=None, sub=None, desc="", notes="") -> dict:
+    """Make the total paid against one bill (link group) equal `target`.
+
+    Needs more  -> adds one payment for the difference.
+    Needs less  -> removes the newest payments first (the last one is reduced if only part must go).
+    target = 0  -> the bill becomes unpaid (every linked payment is removed).
+    """
+    rows = conn.execute("SELECT payment_id, amount FROM payments WHERE link_group=? ORDER BY rowid", (link,)).fetchall()
+    paid = round(sum(r["amount"] or 0 for r in rows), 2)
+    diff = round(target - paid, 2)
+    out = {"added": None, "removed": [], "reduced": None}
+    if diff > 0.005:
+        out["added"] = _db_add_payment(conn, date=date, main=main, sub=sub, amount=diff, payer=payer,
+                                       mode=mode, desc=desc, link=link, notes=notes)
+    elif diff < -0.005:
+        cut = -diff
+        for r in reversed(rows):
+            if cut <= 0.005:
+                break
+            amt = r["amount"] or 0
+            if amt <= cut + 0.005:
+                db_delete_payment(conn, r["payment_id"])
+                out["removed"].append(r["payment_id"])
+                cut = round(cut - amt, 2)
+            else:
+                conn.execute("UPDATE payments SET amount=?, synced=0 WHERE payment_id=?",
+                             (round(amt - cut, 2), r["payment_id"]))
+                out["reduced"] = r["payment_id"]
+                cut = 0
+    return out
+
+
 def pending_count(conn) -> int:
     return sum(conn.execute(f"SELECT count(*) FROM {t} WHERE synced=0").fetchone()[0]
-               for t in ("expenses", "payments", "categories")) + conn.execute(
-                   "SELECT count(*) FROM expense_deletions"
-               ).fetchone()[0]
+               for t in ("expenses", "payments", "categories")) + sum(
+                   conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+                   for t in ("expense_deletions", "payment_deletions"))
 
 
 def sync_to_excel(conn, xlsx: Path) -> tuple[bool, str]:
@@ -632,6 +732,7 @@ def sync_to_excel(conn, xlsx: Path) -> tuple[bool, str]:
         for t in ("expenses", "payments", "categories"):
             conn.execute(f"UPDATE {t} SET synced=1 WHERE synced=0")
         conn.execute("DELETE FROM expense_deletions")
+        conn.execute("DELETE FROM payment_deletions")
     return True, ""
 
 
@@ -751,6 +852,7 @@ def reimport_from_excel(conn, xlsx: Path) -> int:
         conn.execute("DELETE FROM expenses")
         conn.execute("DELETE FROM payments")
         conn.execute("DELETE FROM expense_deletions")
+        conn.execute("DELETE FROM payment_deletions")
         n = import_from_workbook(conn, wb)
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('excel_stamp', ?)", (str(xlsx.stat().st_mtime_ns),))
     return n
@@ -772,6 +874,8 @@ class State:
     papa_net: float
     papa_sheet: float | None
     balance_by_link: dict
+    cost_by_link: dict
+    paid_by_link: dict
 
 
 def _d(iso):
@@ -844,6 +948,7 @@ def read_state(db: str, db_stamp: int, xlsx: str, xlsx_stamp: int) -> State:  # 
         total_cost=sum(num(e["Recorded Cost (₹)"]) or 0 for e in ex),
         total_paid=sum(num(p["Amount (₹)"]) or 0 for p in pay),
         papa_net=papa_net, papa_sheet=papa_sheet, balance_by_link=balance_by_link,
+        cost_by_link=dict(cost_by_link), paid_by_link=dict(paid_by_link),
     )
 
 
@@ -867,6 +972,15 @@ def saved_text(what: str, res: dict) -> str:
 
 def pick_index(options: list, wanted) -> int:
     return options.index(wanted) if wanted in options else 0
+
+
+def payer_mode_widgets(col_payer, col_mode, payers: list, modes: list, k) -> tuple[str, str]:
+    """'Paid by' + 'Account / mode' pair, with your standing rule that Papa's payments are cash."""
+    payer = col_payer.selectbox("Paid by", payers, key=k("payer"))
+    if payer == "Papa":
+        col_mode.text_input("Account / mode", value="Cash (Papa rule)", disabled=True, key=k("papamode"))
+        return payer, "Cash"
+    return payer, col_mode.selectbox("Account / mode", modes, key=k("mode"))
 
 
 def main() -> None:
@@ -967,12 +1081,7 @@ def main() -> None:
             else:
                 pay_amount = total
             p1, p2 = st.columns(2)
-            payer = p1.selectbox("Paid by", PAYERS_SHORT, key=key("payer"))
-            if payer == "Papa":
-                mode = "Cash"  # your standing rule: Papa's payments are cash
-                p2.text_input("Account / mode", value="Cash (Papa rule)", disabled=True, key=key("papamode"))
-            else:
-                mode = p2.selectbox("Account / mode", MODES_SHORT, key=key("mode"))
+            payer, mode = payer_mode_widgets(p1, p2, PAYERS_SHORT, MODES_SHORT, key)
             if st.checkbox("Paid on a different date", key=key("diffdate")):
                 pay_date = st.date_input("Payment date", value=date, key=key("paydate"), format="DD/MM/YYYY")
 
@@ -1102,6 +1211,106 @@ def main() -> None:
                         st.session_state["fv"] = fv + 1
                         st.rerun()
 
+            # ---------------------------------------------------------- Payment status
+            st.divider()
+            st.subheader("Payment status")
+            link = expense["Link Group"]
+            if not link:
+                st.info("This expense has no Link Group, so the app can't match payments to it. "
+                        "Add a Link Group in Excel (and re-import) to manage its payments here.")
+            else:
+                cost_g = round(state.cost_by_link.get(link, 0.0), 2)
+                paid_g = round(state.paid_by_link.get(link, 0.0), 2)
+                owed_g = round(cost_g - paid_g, 2)
+                cur_status = payment_status(cost_g, paid_g)
+                linked = [p for p in state.payments if p["Link Group"] == link]
+                st.caption(f"Now: **{cur_status}** · cost {inr(cost_g)} · paid {inr(paid_g)} · owed {inr(owed_g)}")
+                if linked:
+                    st.dataframe(
+                        [{"ID": p["Payment ID"],
+                          "Date": short_date(p["Payment Date"]) if p["Payment Date"] else p["Date as Written"] or "-",
+                          "Amount": inr(p["Amount (₹)"]), "By": p["Payer"], "Mode": p["Account / Mode"]}
+                         for p in linked],
+                        hide_index=True,
+                    )
+                else:
+                    st.caption("No payments recorded against this expense yet.")
+
+                new_status = st.radio(
+                    "Change payment status to", STATUS_OPTIONS, horizontal=True,
+                    index={"Not paid yet": 0, "Part paid": 1}.get(cur_status, 2),
+                    key=key(f"pstatus_{expense_id}"),
+                )
+                target = None   # what the total paid should become; None = nothing to do
+                if new_status == "Not paid yet":
+                    if paid_g < 0.005:
+                        st.info("Already unpaid - nothing to change.")
+                    else:
+                        target = 0.0
+                elif new_status == "Paid in full":
+                    if abs(owed_g) < 0.005:
+                        st.info("Already paid in full - nothing to change.")
+                    elif owed_g < 0:
+                        st.info(f"Overpaid by {inr(-owed_g)}. To fix it, choose 'Part paid' and set the total paid.")
+                    else:
+                        target = cost_g
+                else:  # Part paid
+                    default_total = paid_g if 0 < paid_g < cost_g else 0.0
+                    wanted = st.number_input(
+                        "Total paid so far should be (₹)", min_value=0.0, value=float(default_total),
+                        step=100.0, format="%.2f", key=key(f"ptarget_{expense_id}"),
+                    )
+                    if not (0 < wanted < cost_g):
+                        st.caption(f"Enter an amount above ₹0 and below the cost ({inr(cost_g)}).")
+                    elif abs(wanted - paid_g) < 0.005:
+                        st.info("That's what's already recorded - nothing to change.")
+                    else:
+                        target = round(wanted, 2)
+
+                sp_date, sp_payer, sp_mode, confirm_remove = dt.date.today(), None, None, True
+                if target is not None and target > paid_g + 0.005:
+                    st.caption(f"A new payment of **{inr(target - paid_g)}** will be added.")
+                    sp_date = st.date_input("Payment date", value=dt.date.today(),
+                                            key=key(f"spdate_{expense_id}"), format="DD/MM/YYYY")
+                    s1, s2 = st.columns(2)
+                    sp_payer, sp_mode = payer_mode_widgets(s1, s2, PAYERS_ALL, MODES_ALL,
+                                                           lambda n: key(f"s{n}_{expense_id}"))
+                elif target is not None and target < paid_g - 0.005:
+                    st.warning(
+                        f"This removes {inr(paid_g - target)} of recorded payments (newest first"
+                        + (", so all payment records for this expense are deleted" if target == 0 else "; the last one may be reduced")
+                        + "). The Payments sheet in Excel is updated too."
+                    )
+                    confirm_remove = st.checkbox("Yes, remove those payments", key=key(f"sconfirm_{expense_id}"))
+
+                if st.button("Update payment status", type="primary", disabled=target is None or not confirm_remove,
+                             key=key(f"pstatus_btn_{expense_id}")):
+                    payload = dict(
+                        date=sp_date, payer=sp_payer, mode=sp_mode, main=expense["Main Category"],
+                        sub=expense["Subcategory"], desc=f"Payment - {expense['Description'] or ''}".strip(" -"),
+                        notes="",
+                    )
+                    try:
+                        res = save_entries(path, lambda c: db_set_paid_total(c, link, target, **payload))
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"Nothing was changed. Reason: {e}")
+                    else:
+                        if res["added"]:
+                            what = f"payment {res['added']} added - {expense_id} is now {new_status.lower()}"
+                        else:
+                            n_gone = len(res["removed"])
+                            bits = []
+                            if n_gone:
+                                bits.append(f"{n_gone} payment record{'s' if n_gone != 1 else ''} removed")
+                            if res["reduced"]:
+                                bits.append(f"payment {res['reduced']} reduced")
+                            what = f"{' and '.join(bits)} - {expense_id} is now {new_status.lower()}"
+                        st.session_state["flash"] = (saved_text(what, res), res["excel_msg"])
+                        st.session_state["fv"] = fv + 1
+                        st.rerun()
+
+            # ---------------------------------------------------------- Delete
+            st.divider()
             linked_payments = sum(
                 p["Link Group"] == expense["Link Group"]
                 for p in state.payments if expense["Link Group"]
@@ -1109,7 +1318,8 @@ def main() -> None:
             if linked_payments:
                 st.info(
                     f"{linked_payments} payment{'s are' if linked_payments != 1 else ' is'} linked to this expense. "
-                    "These payment records are separate and will not change when you edit or delete the expense."
+                    "Deleting the expense does not remove them - set the status to 'Not paid yet' above first "
+                    "if you want those payments removed too."
                 )
             confirm_delete = st.checkbox(
                 f"I understand this will delete expense {expense_id}", key=key(f"confirm_delete_{expense_id}")
@@ -1134,43 +1344,122 @@ def main() -> None:
         if not state.pending:
             st.info("Nothing pending - every recorded purchase is fully paid. 🎉")
         else:
-            by_link = {p["link"]: p for p in state.pending}
-            labels = {
-                g: f"{p['sub']} · {p['desc'][:40]} · {short_date(p['date']) if p['date'] else 'no date'} · owed {inr(p['balance'])}"
-                for g, p in by_link.items()
-            }
-            sel = st.selectbox("Which bill are you paying?", list(by_link), format_func=labels.get, key=key("bill"))
-            bill = by_link[sel]
-            st.caption(f"Cost {inr(bill['cost'])} · paid so far {inr(bill['paid'])} · **owed {inr(bill['balance'])}**")
-            a1, a2 = st.columns(2)
-            amt = a1.number_input("Amount paying now (₹)", min_value=0.0, value=float(bill["balance"]), step=100.0,
-                                  format="%.2f", key=key(f"amt_{sel}"))
-            pdate = a2.date_input("Payment date", value=dt.date.today(), key=key("pdate"), format="DD/MM/YYYY")
-            b1, b2 = st.columns(2)
-            ppayer = b1.selectbox("Paid by", PAYERS_ALL, key=key("ppayer"))
-            if ppayer == "Papa":
-                pmode = "Cash"
-                b2.text_input("Account / mode", value="Cash (Papa rule)", disabled=True, key=key("ppapamode"))
-            else:
-                pmode = b2.selectbox("Account / mode", MODES_ALL, key=key("pmode"))
-            pnotes = st.text_input("Notes (optional)", key=key("pnotes"))
-            if amt > bill["balance"] + 0.005:
-                st.warning(f"That's {inr(amt - bill['balance'])} more than what's owed - it will show as overpaid.")
+            pay_mode = st.radio("Pay", ["One bill", "Several bills of one category"], horizontal=True,
+                                label_visibility="collapsed", key=key("paymode"))
 
-            if st.button("Save payment", type="primary", key=key("savepay")):
-                if amt <= 0:
-                    st.error("Enter an amount greater than 0.")
+            if pay_mode == "One bill":
+                by_link = {p["link"]: p for p in state.pending}
+                labels = {
+                    g: f"{p['sub']} · {p['desc'][:40]} · {short_date(p['date']) if p['date'] else 'no date'} · owed {inr(p['balance'])}"
+                    for g, p in by_link.items()
+                }
+                sel = st.selectbox("Which bill are you paying?", list(by_link), format_func=labels.get, key=key("bill"))
+                bill = by_link[sel]
+                st.caption(f"Cost {inr(bill['cost'])} · paid so far {inr(bill['paid'])} · **owed {inr(bill['balance'])}**")
+                a1, a2 = st.columns(2)
+                amt = a1.number_input("Amount paying now (₹)", min_value=0.0, value=float(bill["balance"]), step=100.0,
+                                      format="%.2f", key=key(f"amt_{sel}"))
+                pdate = a2.date_input("Payment date", value=dt.date.today(), key=key("pdate"), format="DD/MM/YYYY")
+                b1, b2 = st.columns(2)
+                ppayer = b1.selectbox("Paid by", PAYERS_ALL, key=key("ppayer"))
+                if ppayer == "Papa":
+                    pmode = "Cash"
+                    b2.text_input("Account / mode", value="Cash (Papa rule)", disabled=True, key=key("ppapamode"))
                 else:
-                    payload = dict(date=pdate, main=bill["main"], sub=bill["sub"], amount=amt, payer=ppayer,
-                                   mode=pmode, desc=f"Payment - {bill['desc']}".strip(" -"), link=sel, notes=pnotes.strip())
-                    try:
-                        res = save_entries(path, lambda c: db_add_payment(c, payload))
-                    except Exception as e:  # noqa: BLE001
-                        st.error(f"Nothing was saved. Reason: {e}")
+                    pmode = b2.selectbox("Account / mode", MODES_ALL, key=key("pmode"))
+                pnotes = st.text_input("Notes (optional)", key=key("pnotes"))
+                if amt > bill["balance"] + 0.005:
+                    st.warning(f"That's {inr(amt - bill['balance'])} more than what's owed - it will show as overpaid.")
+
+                if st.button("Save payment", type="primary", key=key("savepay")):
+                    if amt <= 0:
+                        st.error("Enter an amount greater than 0.")
                     else:
-                        st.session_state["flash"] = (saved_text(f"payment {res['payment_id']}: {inr(amt)} towards {bill['sub']}", res), res["excel_msg"])
-                        st.session_state["fv"] = fv + 1
-                        st.rerun()
+                        payload = dict(date=pdate, main=bill["main"], sub=bill["sub"], amount=amt, payer=ppayer,
+                                       mode=pmode, desc=f"Payment - {bill['desc']}".strip(" -"), link=sel, notes=pnotes.strip())
+                        try:
+                            res = save_entries(path, lambda c: db_add_payment(c, payload))
+                        except Exception as e:  # noqa: BLE001
+                            st.error(f"Nothing was saved. Reason: {e}")
+                        else:
+                            st.session_state["flash"] = (saved_text(f"payment {res['payment_id']}: {inr(amt)} towards {bill['sub']}", res), res["excel_msg"])
+                            st.session_state["fv"] = fv + 1
+                            st.rerun()
+
+            else:
+                # One lump sum for several deliveries of the same category (e.g. all the brick loads).
+                st.caption("Pay once for all the pending bills of a category. The money is spread over the bills, "
+                           "oldest first, and each bill gets its own payment record - so every bill closes properly.")
+                by_sub: dict[str, list] = {}
+                for p in state.pending:
+                    by_sub.setdefault(p["sub"], []).append(p)
+
+                def cat_label(s):
+                    n = len(by_sub[s])
+                    return f"{s} · {n} bill{'s' if n != 1 else ''} · owed {inr(sum(b['balance'] for b in by_sub[s]))}"
+
+                cat = st.selectbox("Category", sorted(by_sub), format_func=cat_label, key=key("catpay"))
+                bills = sorted(by_sub[cat], key=lambda b: (b["date"] or dt.date.min, b["link"]))  # oldest first
+                bill_by_link = {b["link"]: b for b in bills}
+
+                def bill_label(g):
+                    b = bill_by_link[g]
+                    return f"{short_date(b['date']) if b['date'] else 'no date'} · {b['desc'][:40]} · owed {inr(b['balance'])}"
+
+                chosen = st.multiselect("Bills to include", list(bill_by_link), default=list(bill_by_link),
+                                        format_func=bill_label, key=key(f"catbills_{cat}"))
+                sel_bills = [bill_by_link[g] for g in chosen]
+                if not sel_bills:
+                    st.info("Pick at least one bill.")
+                else:
+                    total_owed = round(sum(b["balance"] for b in sel_bills), 2)
+                    st.caption(f"{len(sel_bills)} bill{'s' if len(sel_bills) != 1 else ''} selected · "
+                               f"**total owed {inr(total_owed)}**")
+                    a1, a2 = st.columns(2)
+                    lump = a1.number_input("Total amount paying now (₹)", min_value=0.0, value=float(total_owed),
+                                           step=100.0, format="%.2f", key=key(f"lump_{cat}_{total_owed}"))
+                    cdate = a2.date_input("Payment date", value=dt.date.today(), key=key("cpdate"), format="DD/MM/YYYY")
+                    b1, b2 = st.columns(2)
+                    cpayer, cmode = payer_mode_widgets(b1, b2, PAYERS_ALL, MODES_ALL, lambda n: key(f"c{n}"))
+                    cnotes = st.text_input("Notes (optional)", key=key("cnotes"))
+
+                    alloc, leftover = allocate(sel_bills, lump)
+                    applied = {b["link"]: a for b, a in alloc}
+                    if lump > 0:
+                        st.dataframe(
+                            [{"Date": short_date(b["date"]) if b["date"] else "-", "For": b["desc"],
+                              "Owed": inr(b["balance"]), "Paying now": inr(applied.get(b["link"], 0)),
+                              "Still owed": inr(b["balance"] - applied.get(b["link"], 0))}
+                             for b in sorted(sel_bills, key=lambda b: (b["date"] or dt.date.min, b["link"]))],
+                            hide_index=True,
+                        )
+                    if leftover > 0.005:
+                        st.error(f"That is {inr(leftover)} more than the selected bills owe. Lower the amount, "
+                                 "or use 'One bill' if you really want to overpay.")
+                    elif lump > 0 and abs(lump - total_owed) < 0.005:
+                        st.success(f"This closes all {len(sel_bills)} selected bill{'s' if len(sel_bills) != 1 else ''}.")
+
+                    if st.button("Save payments", type="primary", key=key("savecatpay")):
+                        if lump <= 0:
+                            st.error("Enter an amount greater than 0.")
+                        elif leftover > 0.005:
+                            st.error("The amount is more than the selected bills owe.")
+                        else:
+                            note = f"Part of {inr(lump)} lump-sum payment for {cat}" + (
+                                f" · {cnotes.strip()}" if cnotes.strip() else "")
+                            payload = dict(allocations=alloc, date=cdate, payer=cpayer, mode=cmode, notes=note)
+                            try:
+                                res = save_entries(path, lambda c: db_add_split_payment(c, **payload))
+                            except Exception as e:  # noqa: BLE001
+                                st.error(f"Nothing was saved. Reason: {e}")
+                            else:
+                                ids = res["payment_ids"]
+                                st.session_state["flash"] = (
+                                    saved_text(f"{len(ids)} payment{'s' if len(ids) != 1 else ''} "
+                                               f"({', '.join(ids)}): {inr(lump)} towards {cat}", res),
+                                    res["excel_msg"])
+                                st.session_state["fv"] = fv + 1
+                                st.rerun()
 
     # ------------------------------------------------------------------ Categories
     with tab_cat:
@@ -1313,7 +1602,6 @@ def main() -> None:
                         st.rerun()
                     finally:
                         conn.close()
-
 
 
 main()
