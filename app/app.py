@@ -649,11 +649,17 @@ def db_update_expense(conn, expense_id: str, p: dict) -> None:
         raise ValueError(f"Expense {expense_id} could not be found.")
 
 
-def db_delete_expense(conn, expense_id: str) -> None:
+def db_delete_expense(conn, expense_id: str, with_payments: bool = False) -> None:
+    row = conn.execute("SELECT link_group FROM expenses WHERE expense_id=?", (expense_id,)).fetchone()
     cur = conn.execute("DELETE FROM expenses WHERE expense_id=?", (expense_id,))
     if cur.rowcount != 1:
         raise ValueError(f"Expense {expense_id} could not be found.")
     conn.execute("INSERT OR IGNORE INTO expense_deletions VALUES (?)", (expense_id,))
+    link = row["link_group"] if row else None
+    if with_payments and link:  # only when no other expense still uses this bill
+        if conn.execute("SELECT count(*) FROM expenses WHERE link_group=?", (link,)).fetchone()[0] == 0:
+            for (pid,) in conn.execute("SELECT payment_id FROM payments WHERE link_group=?", (link,)).fetchall():
+                db_delete_payment(conn, pid)
 
 
 def db_delete_payment(conn, payment_id: str) -> None:
@@ -661,6 +667,15 @@ def db_delete_payment(conn, payment_id: str) -> None:
     if cur.rowcount != 1:
         raise ValueError(f"Payment {payment_id} could not be found.")
     conn.execute("INSERT OR IGNORE INTO payment_deletions VALUES (?)", (payment_id,))
+
+
+def db_relink_payment(conn, payment_id: str, link: str, main: str, sub: str) -> None:
+    """Attach a stray payment to a bill (and its category)."""
+    cur = conn.execute(
+        "UPDATE payments SET link_group=?, main_category=?, subcategory=?, synced=0 WHERE payment_id=?",
+        (link, main, sub, payment_id))
+    if cur.rowcount != 1:
+        raise ValueError(f"Payment {payment_id} could not be found.")
 
 
 def db_add_payment(conn, p: dict) -> dict:
@@ -876,6 +891,8 @@ class State:
     balance_by_link: dict
     cost_by_link: dict
     paid_by_link: dict
+    orphans: list        # payments that don't belong to any expense
+    overpaid: list       # bills paid more than their cost
 
 
 def _d(iso):
@@ -894,8 +911,9 @@ def read_state(db: str, db_stamp: int, xlsx: str, xlsx_stamp: int) -> State:  # 
     } for r in conn.execute("SELECT * FROM expenses ORDER BY rowid")]
     pay = [{
         "Payment ID": r["payment_id"], "Payment Date": _d(r["payment_date"]), "Date as Written": r["date_as_written"],
-        "Subcategory": r["subcategory"], "Amount (₹)": r["amount"], "Payer": r["payer"],
-        "Account / Mode": r["account_mode"], "Link Group": r["link_group"],
+        "Main Category": r["main_category"], "Subcategory": r["subcategory"], "Amount (₹)": r["amount"],
+        "Payer": r["payer"], "Account / Mode": r["account_mode"], "Link Group": r["link_group"],
+        "Description": r["description"], "Source Page": r["source_page"],
     } for r in conn.execute("SELECT * FROM payments ORDER BY rowid")]
     pairs = {(e["Main Category"], e["Subcategory"]) for e in ex if e["Main Category"] and e["Subcategory"]}
     pairs |= {(r[0], r[1]) for r in conn.execute("SELECT main_category, subcategory FROM categories")}
@@ -913,12 +931,21 @@ def read_state(db: str, db_stamp: int, xlsx: str, xlsx_stamp: int) -> State:  # 
         first.setdefault(g, e)
         cost_by_link[g] += num(e["Recorded Cost (₹)"]) or 0
 
-    balance_by_link, pending = {}, []
+    orphans = [{
+        "id": p["Payment ID"], "date": p["Payment Date"], "main": p["Main Category"], "sub": p["Subcategory"],
+        "amount": num(p["Amount (₹)"]) or 0, "payer": p["Payer"], "mode": p["Account / Mode"],
+        "link": p["Link Group"], "desc": p["Description"] or "", "app": p["Source Page"] == "App",
+    } for p in pay if p["Link Group"] not in first]
+
+    balance_by_link, pending, overpaid = {}, [], []
     for g, e in first.items():
         if num(e["Recorded Cost (₹)"]) is None and cost_by_link[g] == 0:
             continue  # amount unknown - not something we can say is owed
         bal = round(cost_by_link[g] - paid_by_link[g], 2)
         balance_by_link[g] = bal
+        if bal < -0.005:
+            overpaid.append({"link": g, "sub": e["Subcategory"], "desc": e["Description"] or "", "date": e["Expense Date"],
+                             "cost": cost_by_link[g], "paid": paid_by_link[g], "over": -bal})
         if bal > 0.005:
             pending.append({
                 "link": g, "main": e["Main Category"], "sub": e["Subcategory"],
@@ -949,6 +976,7 @@ def read_state(db: str, db_stamp: int, xlsx: str, xlsx_stamp: int) -> State:  # 
         total_paid=sum(num(p["Amount (₹)"]) or 0 for p in pay),
         papa_net=papa_net, papa_sheet=papa_sheet, balance_by_link=balance_by_link,
         cost_by_link=dict(cost_by_link), paid_by_link=dict(paid_by_link),
+        orphans=orphans, overpaid=overpaid,
     )
 
 
@@ -1014,6 +1042,11 @@ def main() -> None:
                    "Close Excel and press 'Sync to Excel now' in the Backup tab (or save another entry).")
 
     state = read_state(str(db_file), db_file.stat().st_mtime_ns, str(path), path.stat().st_mtime_ns if path.exists() else 0)
+    stray = [o for o in state.orphans if o["app"]]
+    if state.overpaid or stray:
+        st.warning(f"Payment check: {len(state.overpaid)} bill{'s' if len(state.overpaid) != 1 else ''} paid more than "
+                   f"the cost and {len(state.orphans)} payment{'s' if len(state.orphans) != 1 else ''} not linked to any "
+                   "expense. Open the Overview tab to fix them.")
 
     if flash := st.session_state.pop("flash", None):
         st.success(flash[0])
@@ -1250,9 +1283,7 @@ def main() -> None:
                 elif new_status == "Paid in full":
                     if abs(owed_g) < 0.005:
                         st.info("Already paid in full - nothing to change.")
-                    elif owed_g < 0:
-                        st.info(f"Overpaid by {inr(-owed_g)}. To fix it, choose 'Part paid' and set the total paid.")
-                    else:
+                    else:  # owed -> add a payment; overpaid -> trim the payments back down to the cost
                         target = cost_g
                 else:  # Part paid
                     default_total = paid_g if 0 < paid_g < cost_g else 0.0
@@ -1315,12 +1346,16 @@ def main() -> None:
                 p["Link Group"] == expense["Link Group"]
                 for p in state.payments if expense["Link Group"]
             )
-            if linked_payments:
-                st.info(
-                    f"{linked_payments} payment{'s are' if linked_payments != 1 else ' is'} linked to this expense. "
-                    "Deleting the expense does not remove them - set the status to 'Not paid yet' above first "
-                    "if you want those payments removed too."
-                )
+            shared_bill = bool(expense["Link Group"]) and sum(
+                e["Link Group"] == expense["Link Group"] for e in state.expenses) > 1
+            also_delete_payments = False
+            if linked_payments and shared_bill:
+                st.info(f"{linked_payments} payment{'s are' if linked_payments != 1 else ' is'} linked to this bill, "
+                        "which other expenses share, so they will stay.")
+            elif linked_payments:
+                also_delete_payments = st.checkbox(
+                    f"Also delete the {linked_payments} payment record{'s' if linked_payments != 1 else ''} "
+                    f"linked to it ({inr(paid_g)})", value=True, key=key(f"del_pay_{expense_id}"))
             confirm_delete = st.checkbox(
                 f"I understand this will delete expense {expense_id}", key=key(f"confirm_delete_{expense_id}")
             )
@@ -1329,7 +1364,7 @@ def main() -> None:
                 key=key(f"delete_expense_{expense_id}"),
             ):
                 try:
-                    res = save_entries(path, lambda c: (db_delete_expense(c, expense_id) or {}))
+                    res = save_entries(path, lambda c: (db_delete_expense(c, expense_id, also_delete_payments) or {}))
                 except Exception as e:  # noqa: BLE001
                     st.error(f"Expense was not deleted. Reason: {e}")
                 else:
@@ -1494,6 +1529,63 @@ def main() -> None:
 
     # ------------------------------------------------------------------ Overview
     with tab_over:
+        if state.overpaid or state.orphans:
+            st.subheader("⚠️ Payment check")
+            st.caption("These are what make a category show paid > cost (negative balance).")
+        if state.overpaid:
+            st.markdown("**Bills paid more than their cost**")
+            st.dataframe(
+                [{"Date": short_date(o["date"]) if o["date"] else "-", "Category": o["sub"], "For": o["desc"],
+                  "Cost": inr(o["cost"]), "Paid": inr(o["paid"]), "Overpaid by": inr(o["over"])} for o in state.overpaid],
+                hide_index=True)
+            st.caption("Fix: Manage expenses → pick it → Payment status → 'Paid in full' trims the payments back to the cost. "
+                       "Or edit the cost if the cost was the mistake.")
+        if state.orphans:
+            st.markdown("**Payments not linked to any expense** (usually left over from a deleted expense)")
+            st.dataframe(
+                [{"ID": o["id"], "Date": short_date(o["date"]) if o["date"] else "-", "Category": o["sub"],
+                  "Amount": inr(o["amount"]), "By": o["payer"], "Mode": o["mode"], "For": o["desc"],
+                  "Made in app": "Yes" if o["app"] else "No"} for o in state.orphans],
+                hide_index=True)
+            st.caption("Old entries from your original sheet (adjustments, credits) can be intentional - only change ones you recognise.")
+            orph_by_id = {o["id"]: o for o in state.orphans}
+            oid = st.selectbox("Payment to fix", list(orph_by_id), key=key("orph"),
+                               format_func=lambda i: f"{i} · {orph_by_id[i]['sub']} · {inr(orph_by_id[i]['amount'])} · {orph_by_id[i]['desc'][:30]}")
+            orph = orph_by_id[oid]
+            fix = st.radio("What to do", ["Attach it to a bill", "Delete this payment"], horizontal=True, key=key("orphfix"))
+            if fix == "Attach it to a bill":
+                bills_o = sorted(state.pending, key=lambda b: (b["sub"] != orph["sub"], b["date"] or dt.date.min))
+                if not bills_o:
+                    st.info("No bill is waiting for payment right now, so there is nothing to attach it to.")
+                else:
+                    bo = {b["link"]: b for b in bills_o}
+                    tgt = st.selectbox("Attach to which bill?", list(bo), key=key("orphbill"),
+                                       format_func=lambda g: f"{bo[g]['sub']} · {bo[g]['desc'][:40]} · "
+                                                            f"{short_date(bo[g]['date']) if bo[g]['date'] else 'no date'} · owed {inr(bo[g]['balance'])}")
+                    if orph["amount"] > bo[tgt]["balance"] + 0.005:
+                        st.warning(f"This payment is {inr(orph['amount'] - bo[tgt]['balance'])} more than that bill owes.")
+                    if st.button("Attach payment", type="primary", key=key("orphattach")):
+                        try:
+                            res = save_entries(path, lambda c: (db_relink_payment(c, oid, tgt, bo[tgt]["main"], bo[tgt]["sub"]) or {}))
+                        except Exception as e:  # noqa: BLE001
+                            st.error(f"Nothing was changed. Reason: {e}")
+                        else:
+                            st.session_state["flash"] = (saved_text(f"payment {oid} attached to {bo[tgt]['sub']}", res), res["excel_msg"])
+                            st.session_state["fv"] = fv + 1
+                            st.rerun()
+            else:
+                ok_del = st.checkbox(f"Yes, delete payment {oid} ({inr(orph['amount'])})", key=key("orphdelconfirm"))
+                if st.button("Delete payment", disabled=not ok_del, key=key("orphdel")):
+                    try:
+                        res = save_entries(path, lambda c: (db_delete_payment(c, oid) or {}))
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"Nothing was deleted. Reason: {e}")
+                    else:
+                        st.session_state["flash"] = (saved_text(f"deletion of payment {oid}", res), res["excel_msg"])
+                        st.session_state["fv"] = fv + 1
+                        st.rerun()
+            st.divider()
+
         st.subheader("Money still owed")
         if state.pending:
             st.dataframe(
